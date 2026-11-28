@@ -889,6 +889,12 @@ export default function activate(folium) {
     const y = cleanName(got);
     if (!x || !y) return 0;
     if (x === y) return 100;
+    // 单字歌名（如「晴」）没有 bigram 可比，靠包含关系判定：候选名包含它
+    // 或它包含候选名（如「晴」→「晴天」）都算强匹配。
+    if (x.length === 1 || y.length === 1) {
+      if (y.startsWith(x) || x.startsWith(y)) return 92;
+      return 0;
+    }
     if (x.length >= 2 && y.length >= 2 && (y.includes(x) || x.includes(y))) return 76;
     return Math.round(diceOf(x, y) * 65);
   };
@@ -1097,7 +1103,7 @@ export default function activate(folium) {
   /** 生成一批推荐。append=true 时新行追加在现有列表后面（电台补充用），
    *  并把新行数组返回给调用方，由它自己 await 解析完成后再处理；普通模式
    *  返回新行数量，解析在后台自动进行。 */
-  const generate = async ({ announce = false, append = false } = {}) => {
+  const generate = async ({ announce = false, append = false, want: wantOverride } = {}) => {
     if (busy) return append ? [] : 0;
     const cfg = readSettings();
     if (!cfg.apiUrl) { toast(say.needUrl, 'error'); return append ? [] : 0; }
@@ -1130,12 +1136,13 @@ export default function activate(folium) {
           return { title: t, artist: a, count: e.count };
         }),
       ];
+      const want = Number.isFinite(wantOverride) ? Math.max(1, Math.round(wantOverride)) : (Number.isFinite(cfg.recommendCount) ? Math.max(1, cfg.recommendCount) : 8);
       const answer = await folium.rpc.call('recommend', {
         config: {
           apiUrl: cfg.apiUrl,
           model: cfg.model,
           temperature: cfg.temperature,
-          want: cfg.recommendCount,
+          want,
           userNote: cfg.userNote,
           useToolCalls: cfg.useToolCalls === true,
           maxRounds: Number.isFinite(cfg.maxRounds) ? cfg.maxRounds : 8,
@@ -1146,7 +1153,6 @@ export default function activate(folium) {
         playlistNames: playlistsProfile?.status === 'linked' ? (playlistsProfile.playlistNames ?? []) : [],
       });
       const songs = Array.isArray(answer?.songs) ? answer.songs : [];
-      const want = Number.isFinite(cfg.recommendCount) ? Math.max(1, cfg.recommendCount) : 8;
       let rows = sanitizeSongs(songs, want);
       if (rows.length === 0) throw new Error(say.noSongs);
       // 结果层保险：命中「不感兴趣」的行直接标记（AI 无视排除项时不展示）。
@@ -1376,8 +1382,9 @@ export default function activate(folium) {
     toast(message ?? tr('推荐电台已关闭，正在恢复你原来的歌单…', 'Radio off; restoring your previous queue…'), 'info');
   };
 
-  /** 收集可见列表里「可进电台」的行：匹配成功、歌手也对得上。 */
-  const playableRowsOf = () => results.filter((row) => row.status === 'found' && row.song && !row.mismatch);
+  /** 收集可见列表里「可进电台」的行：匹配成功即可（mismatch 行也有警示，
+   *  用户反馈电台追加太少后放宽——不感兴趣的由排除清单/行级按钮负责）。 */
+  const playableRowsOf = () => results.filter((row) => row.status === 'found' && row.song);
 
   /** 开启电台：快照原歌单，接管队列只播推荐，然后由守护 tick 持续补充。 */
   const startRadio = async () => {
@@ -1485,12 +1492,15 @@ export default function activate(folium) {
     radio.busy = true;
     notifyRadio();
     try {
+      const cfg = readSettings();
       const queueInfo = readQueueKeys();
       if (!queueInfo) { endRadioSession(radio, false); return; }
       const runway = queueInfo.length - 1 - queueInfo.currentIndex;
       if (runway >= RADIO_RUNWAY_MIN) return;
 
-      const freshRows = await generate({ announce: false, append: true });
+      // 电台补批要「多」：候选量取 max(设置值, 12)，一次拉够
+      const want = Math.max(12, Number.isFinite(cfg.recommendCount) ? cfg.recommendCount : 8);
+      const freshRows = await generate({ announce: false, append: true, want });
       if (!radio || disposed) return;
       if (!Array.isArray(freshRows) || freshRows.length === 0) {
         radio.cooldownUntil = Date.now() + RADIO_COOLDOWN_MS;
@@ -1501,8 +1511,12 @@ export default function activate(folium) {
 
       let added = 0;
       let firstAdded = null;
+      // 入队只拦三类：不在音源(非found)、命中「不感兴趣」、队列/本轮已收过。
+      // mismatch（AI 点的歌手音源里没有，匹配到别的版本）在电台里照常入队——
+      // 用户反馈电台追加太少，宁可多给（行上有警示标注，不喜欢可点行级排除）。
       for (const row of freshRows) {
-        if (row.status !== 'found' || !row.song || row.mismatch) continue;
+        if (row.status !== 'found' || !row.song) continue;
+        if (isDisliked(row.title, row.artist)) continue;
         const key = radioKeyOf(row.song);
         if (queueInfo.seen.has(key) || radio.sessionKeys.has(key)) continue;
         try {
