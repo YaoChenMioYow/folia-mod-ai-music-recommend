@@ -455,22 +455,12 @@ export default function activate(folium) {
         step: 1,
       },
       {
-        key: 'useToolCalls',
-        type: 'boolean',
-        label: T('验证后再推（AI 工具调用）', 'Verify before recommending (AI tool calls)'),
-        description: T(
-          '开启后 AI 会先在音源里搜索确认「这个歌手确实唱过这首歌」再写进推荐，从根上消灭编造的版本；代价是每次生成的 Token 消耗约增加 2–4 倍、耗时更长。默认关闭。',
-          'The AI verifies each pick against your music source before including it, eliminating hallucinated versions. Costs roughly 2–4× more tokens and takes longer. Off by default.',
-        ),
-        defaultValue: false,
-      },
-      {
         key: 'maxRounds',
         type: 'number',
         label: T('验证轮数上限', 'Verification round limit'),
         description: T(
-          '「验证后再推」开启时生效。候选是批量验证的，通常 3–5 轮足够；更复杂的口味可以调高。范围 2–24。',
-          'Applies when verification is on. Candidates are verified in batches; 3–5 rounds is usually enough. Range 2–24.',
+          'AI 推荐前会用工具在音源里验证候选，批量进行，通常 3–5 轮足够；更复杂的口味可以调高。范围 2–24。',
+          'The AI verifies candidates against your source in batches; 3–5 rounds is usually enough. Range 2–24.',
         ),
         defaultValue: 8,
         min: 2,
@@ -569,7 +559,7 @@ export default function activate(folium) {
         autoEnqueue: values.autoEnqueue === true,
         userNote: String(values.userNote ?? '').trim(),
         ...flags,
-        useToolCalls: values.useToolCalls === true,
+        useToolCalls: true,
         maxRounds: Math.round(Number(values.maxRounds)),
         trackHistory: values.trackHistory !== false,
       };

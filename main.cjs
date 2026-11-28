@@ -35,7 +35,7 @@ const MAX_REASON_CHARS = 120;
 
 /* 输出契约写在提示里。刻意不用严格的 JSON Schema：OpenAI 兼容生态的长尾网关
  * 遇到 response_format / 严格 schema 常整单拒绝，所以传输层按需退让（见下面
- * requestCompletion 的重试梯子），这里只靠提示词+宽容解析。 */
+ * 验证模式的工具循环），这里只靠提示词+宽容解析。 */
 const SYSTEM_PROMPT = [
   '你是一位私人音乐推荐助手。用户会给你一份听歌档案：常听歌手、常听歌曲、最近播放（新在前）、跳过记录。',
   '请根据这份档案为用户推荐音乐。',
@@ -143,85 +143,6 @@ const httpFetchOf = () => {
  * `response_format` 与 `max_tokens` 都是可选扩展，所以「非鉴权/限额类」的 4xx
  * 会逐个去掉它们重试，而不是让整次推荐失败。
  */
-const requestCompletion = async ({ url, apiKey, model, temperature, systemPrompt, sourcePrompt, signal, log, isDisposed, timeoutMs }) => {
-  const fetchImpl = httpFetchOf();
-  if (!fetchImpl) throw new Error('无法发起网络请求：Electron 的 net.fetch 与全局 fetch 都不可用。');
-
-  /* 停用模组与超时的表现一样（abort），在这里区分开，避免对刚关掉模组的用户
-   * 报一句「请求超时」。 */
-  const failureOf = (error) => new Error(
-    isDisposed?.() ? '模组已停用' : describeFailure(error, timeoutMs),
-  );
-
-  const base = {
-    model,
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: sourcePrompt },
-    ],
-    temperature,
-    stream: false,
-  };
-
-  const attempts = [
-    { ...base, response_format: { type: 'json_object' }, max_tokens: MAX_TOKENS },
-    { ...base, max_tokens: MAX_TOKENS },
-    { ...base },
-  ];
-
-  let lastError = null;
-  for (let index = 0; index < attempts.length; index += 1) {
-    let response;
-    try {
-      response = await fetchImpl(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(attempts[index]),
-        signal,
-      });
-    } catch (error) {
-      throw failureOf(error);
-    }
-
-    if (response.ok) {
-      let data;
-      try {
-        data = await response.json();
-      } catch (error) {
-        throw new Error(`AI 返回的不是合法 JSON：${describeFailure(error, timeoutMs)}`);
-      }
-      const text = extractContentText(data?.choices?.[0]?.message);
-      if (!text) {
-        const finish = data?.choices?.[0]?.finish_reason;
-        throw new Error(
-          finish === 'length'
-            ? 'AI 的回答被长度上限截断，没留下内容。请换一个更听话的模型。'
-            : 'AI 返回的内容是空的。',
-        );
-      }
-      return text;
-    }
-
-    const bodyText = await response.text().catch(() => '');
-    /* 服务商的错误体会展示给用户，所以不能让它把凭据回显出来。网关有时会在
-     * 错误载荷里复读请求头；把密钥（和任何 Bearer token）剥掉再进消息、toast
-     * 或日志。 */
-    const redact = (text) => String(text)
-      .split(apiKey).join('[已隐藏]')
-      .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[已隐藏]')
-      .replace(/("?(?:api[_-]?key|authorization|token)"?\s*[:=]\s*"?)[^"\s,}]{8,}/gi, '$1[已隐藏]');
-    lastError = new Error(`接口返回 ${response.status}：${redact(bodyText).slice(0, 300) || response.statusText}`);
-    // 只有那两个可选字段值得退化重试；其余（密钥错、URL 错、限额…）是用户必须看到的真错误。
-    const retryable = index < attempts.length - 1 && response.status >= 400 && response.status < 500
-      && ![401, 403, 404, 429].includes(response.status);
-    if (!retryable) throw lastError;
-    log?.warn?.(`接口拒绝了第 ${index + 1} 种请求形态，改用更保守的参数重试`, { status: response.status });
-  }
-  throw lastError ?? new Error('请求失败');
-};
 
 // ---------------------------------------------------------------- 验证模式
 
@@ -674,47 +595,27 @@ module.exports = function activate(api) {
       { songs: payload?.playlistSongs, names: payload?.playlistNames },
     );
 
-    api.log.info(`请求 AI 推荐（${model}，要 ${want} 首${config.useToolCalls ? '，验证模式' : ''}）`);
+    api.log.info(`请求 AI 推荐（${model}，要 ${want} 首，验证模式）`);
 
     const controller = new AbortController();
     inFlight.add(controller);
     let raw;
     try {
-      if (config.useToolCalls === true) {
-        raw = await runVerifiedCompletion({
-          url,
-          apiKey,
-          model,
-          temperature,
-          systemPrompt: SYSTEM_PROMPT,
-          sourcePrompt,
-          want,
-          signal: controller.signal,
-          log: api.log,
-          isDisposed: () => disposed,
-          search: askClientSearch,
-          maxRounds: config.maxRounds,
-          emit: (text) => { try { api.rpc.send('activity-log', { text: String(text).slice(0, 200), at: Date.now() }); } catch { /* 窗口不在了 */ } },
-        });
-      } else {
-        const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-        try {
-          raw = await requestCompletion({
-            url,
-            apiKey,
-            model,
-            temperature,
-            systemPrompt: SYSTEM_PROMPT,
-            sourcePrompt,
-            signal: controller.signal,
-            log: api.log,
-            isDisposed: () => disposed,
-            timeoutMs: REQUEST_TIMEOUT_MS,
-          });
-        } finally {
-          clearTimeout(timer);
-        }
-      }
+      raw = await runVerifiedCompletion({
+        url,
+        apiKey,
+        model,
+        temperature,
+        systemPrompt: SYSTEM_PROMPT,
+        sourcePrompt,
+        want,
+        signal: controller.signal,
+        log: api.log,
+        isDisposed: () => disposed,
+        search: askClientSearch,
+        maxRounds: config.maxRounds,
+        emit: (text) => { try { api.rpc.send('activity-log', { text: String(text).slice(0, 200), at: Date.now() }); } catch { /* 窗口不在了 */ } },
+      });
     } finally {
       inFlight.delete(controller);
     }
