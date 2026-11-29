@@ -179,12 +179,14 @@ const SEARCH_TOOL = Object.freeze({
 
 /* 验证模式的多轮循环。没有 response_format 梯子（工具循环里退避重试会让
  * 上下文混乱），失败直接抛；总轮数（用户可配）与总时长双重上限。 */
-const runVerifiedCompletion = async ({ url, apiKey, model, temperature, systemPrompt, sourcePrompt, want, signal, log, isDisposed, search, emit, maxRounds }) => {
+const runVerifiedCompletion = async ({ url, apiKey, model, temperature, systemPrompt, sourcePrompt, want, signal, log, isDisposed, search, emit, maxRounds, searchBudget }) => {
   const messages = [
     { role: 'system', content: `${systemPrompt}\n\n【验证模式】你可以使用 search_songs 工具。硬性要求：最终 JSON 里的每一首歌，都必须在早前的工具调用中确认过「该歌手确实唱过这首歌」。没有验证过的歌不允许出现在结果里。如果连续搜索都找不到某歌手的版本，换别的歌手或别的歌。` },
     { role: 'user', content: sourcePrompt },
   ];
   const MAX_ROUNDS = clampInt(maxRounds, 2, 24, 8);
+  const SEARCH_BUDGET = clampInt(searchBudget, 4, 60, Math.max(24, want * 4));
+  let searchesUsed = 0;
   const say = (text) => { try { emit?.(text); } catch { /* 推送失败不影响生成 */ } log?.info?.(text); };
   say(`开始生成（验证模式，最多 ${MAX_ROUNDS} 轮）`);
   const TOTAL_MS = Math.max(60000, MAX_ROUNDS * 25000);   // 轮数越多总时长越宽
@@ -276,7 +278,7 @@ const runVerifiedCompletion = async ({ url, apiKey, model, temperature, systemPr
       const searchOne = async (cand) => {
         const query = cand.artist ? `${cand.title} ${cand.artist}` : cand.title;
         try {
-          const items = await search(query, perLimit);
+          const items = await search(query, { title: cand.title, artist: cand.artist, limit: perLimit });
           const slim = (Array.isArray(items) ? items : []).slice(0, 12).map((item) => ({
             title: clip(item?.title, 100),
             artist: clip(item?.artist, 100),
@@ -553,7 +555,7 @@ module.exports = function activate(api) {
     return { ok: true };
   });
 
-  const askClientSearch = (query, limit) => new Promise((resolve) => {
+  const askClientSearch = (query, extra = {}) => new Promise((resolve) => {
     if (disposed) { resolve([]); return; }
     const callId = `s${++searchCallSeq}-${Date.now().toString(36)}`;
     const timer = setTimeout(() => {
@@ -562,7 +564,13 @@ module.exports = function activate(api) {
     }, TOOL_SEARCH_TIMEOUT_MS);
     pendingSearches.set(callId, { resolve, timer });
     try {
-      api.rpc.send('tool-search-request', { callId, query: String(query ?? '').slice(0, 160), limit: clampInt(limit, 1, 12, 8) });
+      api.rpc.send('tool-search-request', {
+        callId,
+        query: String(query ?? '').slice(0, 160),
+        title: String(extra.title ?? '').slice(0, 120),
+        artist: String(extra.artist ?? '').slice(0, 120),
+        limit: clampInt(extra.limit, 1, 12, 8),
+      });
     } catch {
       clearTimeout(timer);
       pendingSearches.delete(callId);
@@ -614,6 +622,7 @@ module.exports = function activate(api) {
         isDisposed: () => disposed,
         search: askClientSearch,
         maxRounds: config.maxRounds,
+        searchBudget: payload?.searchBudget,
         emit: (text) => { try { api.rpc.send('activity-log', { text: String(text).slice(0, 200), at: Date.now() }); } catch { /* 窗口不在了 */ } },
       });
     } finally {

@@ -468,6 +468,19 @@ export default function activate(folium) {
         step: 1,
       },
       {
+        key: 'searchGapMs',
+        type: 'number',
+        label: T('搜索间隔（毫秒）', 'Search gap (ms)'),
+        description: T(
+          '两次音源搜索之间的最小间隔。音源限频严格时调大（如 1500），一般 800 足够。',
+          'Minimum gap between source searches. Raise it (e.g. 1500) if your provider rate-limits aggressively.',
+        ),
+        defaultValue: 800,
+        min: 0,
+        max: 5000,
+        step: 100,
+      },
+      {
         key: 'autoEnqueue',
         type: 'boolean',
         label: T('搜索到后自动加入队列', 'Auto enqueue matched songs'),
@@ -852,6 +865,104 @@ export default function activate(folium) {
     try { await folium.storage.set(RESULTS_KEY, { v: 1, rows }); } catch { /* 配额之类的意外，不值得打扰用户 */ }
   };
 
+  // ---------------------------------------------------------------- 搜索缓存与限速
+
+  /* 音源（酷狗/网易云等）会对搜索频率限频，验证模式一轮就是十几次搜索。
+   * 三层节流：
+   *  ① 验证结论缓存（持久化）：「歌手X唱过歌Y吗」搜过一次就记住（含“找不到”
+   *     的负缓存），AI 再提名同一候选时零搜索直接回答；
+   *  ② 会话 DTO 缓存（内存 30 分钟）：同查询重复搜索直接复用带 ref 的结果；
+   *  ③ 客户端限速：两次 omni 搜索强制最小间隔（可设置），遇限频错误全局
+   *     冷却 45 秒。 */
+
+  const SEARCH_VERDICT_KEY = 'search-verdict-v1';
+  const SEARCH_VERDICT_CAP = 400;
+  const SEARCH_VERDICT_TTL = 14 * 24 * 3600 * 1000;
+  const LIVE_CACHE_TTL = 30 * 60 * 1000;
+  const LIVE_CACHE_CAP = 60;
+  const OMNI_COOLDOWN_MS = 45000;
+
+  let verdict = { v: 1, verdicts: {} };
+  const liveCache = new Map();        // pairKey -> { items, at }
+  let lastOmniAt = 0;
+  let omniCooldownUntil = 0;
+
+  const loadVerdict = async () => {
+    try {
+      const raw = await folium.storage.get(SEARCH_VERDICT_KEY);
+      if (raw && raw.v === 1 && raw.verdicts) verdict = raw;
+    } catch (error) { log.warn?.('读取搜索缓存失败', error); }
+  };
+
+  const trimVerdict = () => {
+    const entries = Object.entries(verdict.verdicts).sort(([, x], [, y]) => (y.at || 0) - (x.at || 0));
+    verdict.verdicts = Object.fromEntries(entries.slice(0, SEARCH_VERDICT_CAP));
+  };
+
+  const saveVerdictNow = async () => {
+    trimVerdict();
+    try { await folium.storage.set(SEARCH_VERDICT_KEY, verdict); } catch (error) { log.warn?.('搜索缓存没写进去', error); }
+  };
+
+  let verdictTimer = null;
+  const scheduleVerdictSave = () => {
+    if (verdictTimer !== null) return;
+    verdictTimer = setTimeout(() => { verdictTimer = null; void saveVerdictNow(); }, 1500);
+  };
+
+  const normPairKey = (title, artist) => `${cleanName(title)}|${cleanName(artist)}`;
+
+  /** null=没搜过；true=确认存在（matched=实际匹配到的歌手）；false=确认找不到。 */
+  const getVerdict = (key) => {
+    const entry = verdict.verdicts[key];
+    if (!entry) return null;
+    if (Date.now() - (entry.at || 0) > SEARCH_VERDICT_TTL) return null;
+    if (entry.ok === 1) return { ok: true, matched: entry.matched ?? '' };
+    return { ok: false };
+  };
+
+  const setVerdict = (key, ok, matched) => {
+    verdict.verdicts[key] = { ok: ok ? 1 : 0, matched: String(matched ?? '').slice(0, 120), at: Date.now() };
+    scheduleVerdictSave();
+  };
+
+  const liveGet = (key) => {
+    const e = liveCache.get(key);
+    if (!e) return null;
+    if (Date.now() - e.at > LIVE_CACHE_TTL) { liveCache.delete(key); return null; }
+    return e.items;
+  };
+
+  const liveSet = (key, items) => {
+    liveCache.set(key, { items, at: Date.now() });
+    if (liveCache.size > LIVE_CACHE_CAP) {
+      const oldest = [...liveCache.entries()].sort(([, x], [, y]) => x.at - y.at)[0];
+      if (oldest) liveCache.delete(oldest[0]);
+    }
+  };
+
+  /** 带最小间隔与限频冷却的 omni 搜索。 */
+  const pacedOmniSearch = async (query, limit) => {
+    const gap = Math.max(0, Number(readSettings().searchGapMs) || 0);
+    const wait = Math.max(lastOmniAt + gap - Date.now(), omniCooldownUntil - Date.now(), 0);
+    if (wait > 0) await sleep(wait);
+    if (disposed) throw Object.assign(new Error('disposed'), { code: 'aborted' });
+    lastOmniAt = Date.now();
+    try {
+      const answer = await folium.omni.searchSongs(query, { limit });
+      return Array.isArray(answer?.items) ? answer.items : [];
+    } catch (error) {
+      const code = String(error?.code ?? '');
+      if (code === 'rate-limited' || /429|rate/i.test(String(error?.message ?? ''))) {
+        omniCooldownUntil = Date.now() + OMNI_COOLDOWN_MS;
+        activityLog.unshift({ text: tr('音源限频，搜索暂停 45 秒…', 'Provider rate limit; pausing searches for 45s'), at: Date.now() });
+        if (activityLog.length > ACTIVITY_CAP) activityLog.length = ACTIVITY_CAP;
+        render();
+      }
+      throw error;
+    }
+  };
+
   // ---------------------------------------------------------------- 匹配
 
   const cleanName = (value) => String(value ?? '')
@@ -981,26 +1092,40 @@ export default function activate(folium) {
     row.error = '';
     row.mismatch = false;
     render();
-    const query = `${row.title} ${row.artist}`.trim();
-    try {
-      const answer = await folium.omni.searchSongs(query, { limit: SEARCH_LIMIT });
-      const items = Array.isArray(answer?.items) ? answer.items : [];
-      const best = pickBest(items, row.title, row.artist);
-      if (best) {
-        row.status = 'found';
-        row.song = best;
-        /* 歌手完全对不上：热门歌的翻唱版本被搜到了、但指定歌手的版本不在
-         * 结果里。照旧可播放，但标记出来——展示真实匹配到的歌，且自动入队
-         * 跳过它，不让封面版悄悄混进队列。 */
-        row.mismatch = Boolean(row.artist) && artistScoreOf(row.artist, best.artist ?? '') === 0;
-      } else {
-        row.status = 'missing';
-        row.error = '';
+    const pairKey = normPairKey(row.title, row.artist);
+    const verdictNow = getVerdict(pairKey);
+    if (verdictNow && verdictNow.ok === false) {
+      // 负缓存：之前已确认「该歌手版本找不到」，不再浪费搜索次数。
+      row.status = 'missing';
+      row.error = tr('（缓存）之前已确认找不到', '(cached) not found earlier');
+      render();
+      return;
+    }
+    let items = liveGet(pairKey);
+    if (!items) {
+      try {
+        items = await pacedOmniSearch(`${row.title} ${row.artist}`.trim(), SEARCH_LIMIT);
+        liveSet(pairKey, items);
+      } catch (error) {
+        row.status = 'error';
+        row.error = explainOmniError(error);
+        row.mismatch = false;
+        render();
+        return;
       }
-    } catch (error) {
-      row.status = 'error';
-      row.error = explainOmniError(error);
-      row.mismatch = false;
+    }
+    const best = pickBest(items, row.title, row.artist);
+    setVerdict(pairKey, Boolean(best), best?.artist ?? '');
+    if (best) {
+      row.status = 'found';
+      row.song = best;
+      /* 歌手完全对不上：热门歌的翻唱版本被搜到了、但指定歌手的版本不在
+       * 结果里。照旧可播放，但标记出来——展示真实匹配到的歌，且自动入队
+       * 跳过它，不让封面版悄悄混进队列。 */
+      row.mismatch = Boolean(row.artist) && artistScoreOf(row.artist, best.artist ?? '') === 0;
+    } else {
+      row.status = 'missing';
+      row.error = '';
     }
     render();
   };
@@ -2388,20 +2513,35 @@ export default function activate(folium) {
   try {
     folium.rpc.on('tool-search-request', async (payload) => {
       const callId = String(payload?.callId ?? '');
+      const title = String(payload?.title ?? '').slice(0, 120);
+      const artist = String(payload?.artist ?? '').slice(0, 120);
       const query = String(payload?.query ?? '').slice(0, 160);
       const limit = Math.min(12, Math.max(1, Number(payload?.limit) || 8));
-      if (!callId || !query) return { ok: false };
-      let items = [];
-      try {
-        const answer = await folium.omni.searchSongs(query, { limit });
-        items = (Array.isArray(answer?.items) ? answer.items : [])
-          .filter((item) => item?.ref)
-          .slice(0, limit)
-          .map((item) => ({ title: String(item.title ?? '').slice(0, 100), artist: String(item.artist ?? '').slice(0, 100) }));
-      } catch (error) {
-        log.warn?.('验证搜索失败', error);
+      if (!callId) return { ok: false };
+      const pairKey = normPairKey(title || query, artist);
+      let result;
+      const verdictNow = getVerdict(pairKey);
+      if (verdictNow && verdictNow.ok === false) {
+        // 负缓存：这个组合之前确认过找不到，AI 直接换候选，不浪费搜索。
+        result = { found: false, cached: true };
+      } else if (verdictNow && verdictNow.ok === true) {
+        // 正缓存：确认存在。AI 只需确认信息，不用搜索。
+        result = { found: true, artist: verdictNow.matched ?? artist, cached: true };
+      } else {
+        let items = [];
+        try {
+          items = await pacedOmniSearch(query || `${title} ${artist}`.trim(), limit);
+          liveSet(pairKey, items);
+        } catch (error) {
+          log.warn?.('验证搜索失败', error);
+        }
+        const best = pickBest(items, title, artist);
+        setVerdict(pairKey, Boolean(best), best?.artist ?? '');
+        result = best
+          ? { found: true, artist: best.artist, items: items.filter((item) => item?.ref).slice(0, limit).map((item) => ({ title: String(item.title ?? '').slice(0, 100), artist: String(item.artist ?? '').slice(0, 100) })) }
+          : { found: false, note: '没有搜到结果：该歌手可能没唱过这首歌，或音源未收录' };
       }
-      try { await folium.rpc.call('tool-search-result', { callId, items }); } catch { /* main 已超时放弃 */ }
+      try { await folium.rpc.call('tool-search-result', { callId, ...result }); } catch { /* main 已超时放弃 */ }
       return { ok: true };
     });
   } catch (error) { log.warn?.('工具搜索通道注册失败', error); }
