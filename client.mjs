@@ -1576,6 +1576,8 @@ export default function activate(folium) {
       }
       radio.phase = 'active';
       for (const song of next) radio.sessionKeys.add(radioKeyOf(song));
+      // replaceQueue 整表替换=全部入队：行状态与真实队列对齐（文案/去重用）
+      for (const row of playable) row.enqueued = true;
       await persistRadioSnapshot(radio);
       // 别人（用户、别的模组、宿主）动了队列：电台的歌还在就继续，否则退出且不恢复
       radio.unsubscribe = folium.events.on('playback.queueChanged', (change) => {
@@ -1648,6 +1650,7 @@ export default function activate(folium) {
           if (await playback.enqueue(row.song) === true) {
             radio.sessionKeys.add(key);
             queueInfo.seen.add(key);
+            row.enqueued = true;
             added += 1;
             if (!firstAdded) firstAdded = row.song;
           }
@@ -2047,10 +2050,16 @@ export default function activate(folium) {
           if (matched && row.mismatch) {
             const warn = document.createElement('div');
             warn.style.cssText = css.statusWarn;
-            warn.textContent = tr(
-              `⚠ 音源里没找到「${row.artist}」的版本，已匹配其他歌手；自动入队跳过了这首`,
-              `⚠ ${row.artist}'s version not found; matched another artist, skipped by auto-enqueue`,
-            );
+            // 文案与真实队列状态一致：电台已接管时这些行确实入队了，不能再说“跳过”。
+            warn.textContent = (radio || row.enqueued)
+              ? tr(
+                  `⚠ 音源里没有「${row.artist}」的版本，已入队其他歌手的版本（不喜欢点右侧 👎 排除）`,
+                  `⚠ ${row.artist}'s version not found; another version is queued (use 👎 to exclude)`,
+                )
+              : tr(
+                  `⚠ 音源里没找到「${row.artist}」的版本，已匹配其他歌手；自动入队跳过了这首`,
+                  `⚠ ${row.artist}'s version not found; matched another artist, skipped by auto-enqueue`,
+                );
             info.appendChild(warn);
           } else if (matched && (row.song.title !== row.title || (row.song.artist ?? '') !== row.artist)) {
             const note = document.createElement('div');
