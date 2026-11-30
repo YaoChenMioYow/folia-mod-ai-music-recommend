@@ -829,10 +829,14 @@ export default function activate(folium) {
   let clearArmedAt = 0;
   let keyKnown = null;          // null=还没查过；true/false=密钥是否已配置（缓存，避免每次重绘都发 IPC）
 
-  /* AI 实时活动日志：main 在工具循环里推的事件，存环形缓冲，推荐页的日志
-   * 栏渲染。缓冲独立于页面生命周期（页面没开时照样积累，打开就能看到尾巴）。 */
+  /* AI 实时活动日志：main 在工具循环里推的事件，存环形缓冲，推荐页/播放器
+   * 面板的日志栏渲染。最近 20 条持久化到 storage——Folia 重载后还能回看
+   * 上一轮 AI 干了什么（排障时很有用）。 */
   const ACTIVITY_CAP = 40;
+  const ACTIVITY_PERSIST_CAP = 20;
+  const ACTIVITY_KEY = 'activity-log-v1';
   const activityLog = [];   // {text, at} 新的在前
+  let activityLoaded = false;
 
   const refreshKeyStatus = async () => {
     keyKnown = await hasKey();
@@ -1307,6 +1311,8 @@ export default function activate(folium) {
       return rows.length;
     } catch (error) {
       statusText = `${say.generateFailed}：${String(error?.message ?? error).slice(0, 160)}`;
+      pushLog(statusText, Date.now());
+      saveActivitySoon();
       render();
       if (announce) toast(statusText, 'error');
       return append ? [] : 0;
@@ -2003,6 +2009,7 @@ export default function activate(folium) {
           logBox.appendChild(line);
         });
         logCard.appendChild(logBox);
+        logBox.scrollTop = logBox.scrollHeight;
         root.appendChild(logCard);
       }
 
@@ -2364,6 +2371,7 @@ export default function activate(folium) {
         });
       }
       root.appendChild(logBox);
+      logBox.scrollTop = logBox.scrollHeight;
 
       // ── 快速调参
       const tuneTitle = document.createElement('div');
@@ -2688,13 +2696,40 @@ export default function activate(folium) {
 
   /* AI 实时活动日志订阅：main 在工具循环里推的事件进环形缓冲，推荐页日志栏渲染。
    * 缓冲独立于页面生命周期（页面没开时照样积累，打开就能看到尾巴）。 */
+  const pushLog = (text, at) => {
+    activityLog.unshift({ text: String(text).slice(0, 200), at: at || Date.now() });
+    if (activityLog.length > ACTIVITY_CAP) activityLog.length = ACTIVITY_CAP;
+    render();
+  };
+
+  const loadActivity = async () => {
+    try {
+      const raw = await folium.storage.get(ACTIVITY_KEY);
+      if (Array.isArray(raw?.entries)) {
+        for (const e of raw.entries) {
+          if (e && typeof e.text === 'string') activityLog.push({ text: e.text.slice(0, 200), at: Number(e.at) || 0 });
+        }
+      }
+    } catch { /* 没有历史就算了 */ }
+    activityLoaded = true;
+  };
+
+  const saveActivitySoon = () => {
+    // 防抖持久化：只存最近 20 条
+    if (saveActivitySoon._t) clearTimeout(saveActivitySoon._t);
+    saveActivitySoon._t = setTimeout(() => {
+      saveActivitySoon._t = null;
+      const entries = activityLog.slice(0, ACTIVITY_PERSIST_CAP).map((e) => ({ text: e.text, at: e.at }));
+      void folium.storage.set(ACTIVITY_KEY, { v: 1, entries }).catch(() => {});
+    }, 1200);
+  };
+
   try {
     folium.rpc.on('activity-log', (payload) => {
       const text = String(payload?.text ?? '').slice(0, 200);
       if (!text) return;
-      activityLog.unshift({ text, at: Number(payload?.at) || Date.now() });
-      if (activityLog.length > ACTIVITY_CAP) activityLog.length = ACTIVITY_CAP;
-      render();
+      pushLog(text, Number(payload?.at) || Date.now());
+      saveActivitySoon();
     });
   } catch (error) { log.warn?.('活动日志通道注册失败', error); }
 
