@@ -366,6 +366,15 @@ const buildSourcePrompt = (digest, want, userNote, dislikes, playlists) => {
     for (const d of dislikedSongs) lines.push(`- 歌曲：${clip(d.artist, 120)}《${clip(d.title, 120)}》`);
   }
 
+
+  /* 「官方推荐」候选池：平台每天的推荐/私人FM。让 AI 优先从中挑——
+   * 都是平台确认可播的曲子，能大幅减少验证搜索。 */
+  const officialSongs = Array.isArray(playlists?.officialSongs) ? playlists.officialSongs.slice(0, 40) : [];
+  if (officialSongs.length > 0) {
+    lines.push('', '官方推荐候选池（平台每天的推荐与私人FM曲目，全部确认可播放）：');
+    officialSongs.forEach((song) => lines.push(`- ${song.artist ? `${clip(song.artist, 120)}《${clip(song.title, 120)}》` : `《${clip(song.title, 120)}》`}`));
+    lines.push('', '强建议：优先从这个候选池里挑歌（可直接挑 5 首以上），不足时再用你的音乐知识补足。从这里挑的歌无需担心歌手是否唱过——平台已经给出了演唱者。');
+  }
   lines.push('', `请推荐 ${want} 首歌。`);
   return lines.join('\n');
 };
@@ -600,7 +609,7 @@ module.exports = function activate(api) {
       want,
       payload?.userNote ?? config.userNote,
       payload?.dislikes,
-      { songs: payload?.playlistSongs, names: payload?.playlistNames },
+      { songs: payload?.playlistSongs, names: payload?.playlistNames, officialSongs: payload?.officialSongs },
     );
 
     api.log.info(`请求 AI 推荐（${model}，要 ${want} 首，验证模式）`);
