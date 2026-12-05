@@ -210,6 +210,7 @@ const runVerifiedCompletion = async ({ url, apiKey, model, temperature, systemPr
   const MAX_ROUNDS = clampInt(maxRounds, 2, 24, 8);
   const SEARCH_BUDGET = clampInt(searchBudget, 4, 60, Math.max(24, want * 4));
   let searchesUsed = 0;
+  const toolTally = { search_rounds: 0, search_calls: 0, kugou_list: 0, kugou_songs: 0 };
   const say = (text) => { try { emit?.(text); } catch { /* 推送失败不影响生成 */ } log?.info?.(text); };
   say(`开始生成（验证模式，最多 ${MAX_ROUNDS} 轮）`);
   const TOTAL_MS = Math.max(60000, MAX_ROUNDS * 25000);   // 轮数越多总时长越宽
@@ -260,16 +261,41 @@ const runVerifiedCompletion = async ({ url, apiKey, model, temperature, systemPr
 
     if (toolCalls.length === 0) {
       // 收尾：模型给出最终答案
+      say(`AI 直接给出答案（本轮无工具调用${round === 0 ? '，全程未调用任何工具' : ''}）`);
       const text = extractContentText(message);
       if (!text) {
         throw new Error('AI 返回的内容是空的。');
       }
-      say(`完成：共 ${Math.round((Date.now() - startedAt) / 1000)} 秒`);
+      say(`完成：共 ${Math.round((Date.now() - startedAt) / 1000)} 秒 · 工具统计: search_songs×${toolTally.search_calls}, get_kugou_songs 目录×${toolTally.kugou_list} 曲目×${toolTally.kugou_songs}`);
       return text;
     }
 
     // 工具轮：把每个 tool_call 里的候选展开成搜索任务，并发执行后按原顺序回灌
     messages.push(message);
+    // 工具调用清单：这一轮 AI 实际调了哪些工具、带了什么参数（进日志栏，方便核对）
+    {
+      const parts = toolCalls.map((call) => {
+        const fnName = call?.function?.name ?? '?';
+        let brief = '';
+        try {
+          const a = JSON.parse(call?.function?.arguments ?? '{}');
+          if (fnName === 'get_kugou_songs') {
+            brief = a.scope === 'songs' ? `scope=songs id=${a.playlistId ?? '?'}${a.official ? ' (官方主题)' : ''}` : 'scope=list';
+          } else {
+            const checks = Array.isArray(a?.checks) ? a.checks : (a?.title ? [a] : []);
+            brief = checks.length > 0 ? `${checks.length} 项: ${checks.slice(0, 3).map((c) => `${clip(c.artist ?? '', 24)}《${clip(c.title ?? '', 30)}》`).join(', ')}${checks.length > 3 ? ' 等' : ''}` : '无候选';
+          }
+        } catch { brief = '参数解析失败'; }
+        return `${fnName}(${brief})`;
+      });
+      say(`工具调用第 ${round + 1} 轮 [${parts.join(' | ')}]`);
+      for (const call of toolCalls) {
+        if (call?.function?.name === 'search_songs') { toolTally.search_rounds += 1; toolTally.search_calls += 1; }
+        else if (call?.function?.name === 'get_kugou_songs') {
+          try { (JSON.parse(call?.function?.arguments ?? '{}').scope === 'songs') ? toolTally.kugou_songs += 1 : toolTally.kugou_list += 1; } catch { /* 忽略 */ }
+        }
+      }
+    }
     for (const call of toolCalls) {
       const fnName = call?.function?.name;
       let args = {};
