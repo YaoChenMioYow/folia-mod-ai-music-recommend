@@ -229,7 +229,7 @@ const runVerifiedCompletion = async ({ url, apiKey, model, temperature, systemPr
           'Content-Type': 'application/json',
           Authorization: `Bearer ${apiKey}`,
         },
-        body: JSON.stringify({ model, messages, temperature, stream: false, tools: [SEARCH_TOOL, KUGOU_TOOL], tool_choice: 'auto' }),
+        body: JSON.stringify({ model, messages, temperature, stream: false, tools: kugouBrowse ? [SEARCH_TOOL, KUGOU_TOOL] : [SEARCH_TOOL], tool_choice: 'auto' }),
         signal,
       });
     } catch (error) {
@@ -276,6 +276,11 @@ const runVerifiedCompletion = async ({ url, apiKey, model, temperature, systemPr
       try {
         args = JSON.parse(call?.function?.arguments ?? '{}');
       } catch { args = {}; }
+      if (fnName === 'get_kugou_songs' && !kugouBrowse) {
+        // 双保险：数据源未勾选时工具不该被调用（此时它也不在 tools 里）
+        messages.push({ role: 'tool', tool_call_id: call?.id ?? '', content: JSON.stringify({ error: '酷狗歌单源数据源未启用：请在模组设置里勾选「⑥ 酷狗歌单源」' }) });
+        continue;
+      }
       if (fnName === 'get_kugou_songs') {
         // 主动拉取酷狗歌单/官方推荐主题：list=目录；songs=按 id 取曲目
         try {
@@ -781,7 +786,9 @@ module.exports = function activate(api) {
         log: api.log,
         isDisposed: () => disposed,
         search: askClientSearch,
-        kugouBrowse,
+        // 酷狗主动拉取只在用户勾选了「⑥ 酷狗歌单源」且确实有导出数据时开放：
+        // 未勾选时工具不注册、系统提示也不提，AI 根本不知道有这个工具。
+        kugouBrowse: config.useKugouData === true && Array.isArray(payload?.kugouSongs) && payload.kugouSongs.length > 0 ? kugouBrowse : null,
         maxRounds: config.maxRounds,
         searchBudget: payload?.searchBudget,
         emit: (text) => { try { api.rpc.send('activity-log', { text: String(text).slice(0, 200), at: Date.now() }); } catch { /* 窗口不在了 */ } },
