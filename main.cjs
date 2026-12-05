@@ -181,7 +181,7 @@ const SEARCH_TOOL = Object.freeze({
 /* 「酷狗歌单主动拉取」工具：AI 觉得候选池不够时，按歌单/主题主动取曲目。
  * 数据来自 kugou-playlist-source 的磁盘交接文件（main 直接读，零网络请求）。 */
 /* 工具循环系统提示里的酷狗段（仅当酷狗数据可用时注入，见 runVerifiedCompletion）。 */
-const KUGOU_TOOL_GUIDANCE = ['', '【酷狗歌单】你还有 get_kugou_songs 工具：候选池不够时（或想贴合用户某张歌单的曲风时），先用 scope=list 看目录（歌单+官方推荐主题），再用 scope=songs+playlistId 拉整单曲目（每单最多 60 首）。从返回曲目里挑的歌与 search_songs 验证过的歌同等可信——酷狗已在它们平台确认过可播，无需再验证。'].join('\n');
+const KUGOU_TOOL_GUIDANCE = ['', '【酷狗歌单工具——强建议使用】提示词里的候选池只是冰山一角：用户在酷狗还有更多歌单（含完整收藏），只能通过 get_kugou_songs 工具读取。请务必先调一次 scope=list 看目录，再挑与用户口味最相关的 1-2 张歌单用 scope=songs+playlistId 拉曲目（每单≤60 首），从返回曲目里挑至少一半的推荐——这比凭空生成的推荐更贴合用户真实收藏。从工具返回曲目里挑的歌与 search_songs 验证过的歌同等可信（酷狗已确认可播），无需再验证。'].join('\n');
 
 const KUGOU_TOOL = Object.freeze({
   type: 'function',
