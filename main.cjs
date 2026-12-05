@@ -278,7 +278,7 @@ const runVerifiedCompletion = async ({ url, apiKey, model, temperature, systemPr
       } catch { args = {}; }
       if (fnName === 'get_kugou_songs' && !kugouBrowse) {
         // 双保险：数据源未勾选时工具不该被调用（此时它也不在 tools 里）
-        messages.push({ role: 'tool', tool_call_id: call?.id ?? '', content: JSON.stringify({ error: '酷狗歌单源数据源未启用：请在模组设置里勾选「⑥ 酷狗歌单源」' }) });
+        messages.push({ role: 'tool', tool_call_id: call?.id ?? '', content: JSON.stringify({ error: '酷狗歌单与推荐数据源未启用：请在模组设置里勾选「⑥ 酷狗歌单与推荐」' }) });
         continue;
       }
       if (fnName === 'get_kugou_songs') {
@@ -416,16 +416,16 @@ const buildSourcePrompt = (digest, want, userNote, dislikes, playlists) => {
    * 都是平台确认可播的曲子，能大幅减少验证搜索。 */
   const officialSongs = Array.isArray(playlists?.officialSongs) ? playlists.officialSongs.slice(0, 40) : [];
   if (officialSongs.length > 0) {
-    lines.push('', '官方推荐候选池（平台每天的推荐与私人FM曲目，全部确认可播放）：');
+    lines.push('', '网易云官方推荐候选池（你登录的网易云账号的每日推荐与私人FM曲目，全部确认可播放）：');
     officialSongs.forEach((song) => lines.push(`- ${song.artist ? `${clip(song.artist, 120)}《${clip(song.title, 120)}》` : `《${clip(song.title, 120)}》`}`));
     lines.push('', '强建议：优先从这个候选池里挑歌（可直接挑 5 首以上），不足时再用你的音乐知识补足。从这里挑的歌无需担心歌手是否唱过——平台已经给出了演唱者。');
   }
 
-  /* 「酷狗歌单源」候选池：酷狗账号歌单 + 酷狗官方推荐（每日推荐与推荐页卡片）。
+  /* 「酷狗歌单与推荐」候选池：酷狗账号歌单 + 酷狗官方推荐（每日推荐与推荐页卡片）。
    * 同样是平台侧确认的曲目，酷狗音源下的播放成功率极高。 */
   const kugouOfficial = Array.isArray(playlists?.kugouSongs) ? playlists.kugouSongs.slice(0, 40) : [];
   if (kugouOfficial.length > 0) {
-    lines.push('', '酷狗候选池（用户的酷狗账号歌单与酷狗官方推荐，全部确认可播放）：');
+    lines.push('', '酷狗歌单与推荐候选池（用户的酷狗账号歌单与酷狗官方推荐，全部确认可播放）：');
     kugouOfficial.forEach((song) => lines.push(`- ${song.artist ? `${clip(song.artist, 120)}《${clip(song.title, 120)}》` : `《${clip(song.title, 120)}》`}`));
     lines.push('', '强建议：这里的曲目同样可以放心直接挑——它们来自用户实际收藏的歌单或酷狗官方推荐，与听歌口味高度吻合。');
   }
@@ -443,8 +443,8 @@ const buildSourcePrompt = (digest, want, userNote, dislikes, playlists) => {
     ['userNote', '用户的额外偏好'],
     ['playlists', '账号歌单（用户自己收藏的歌'],
     ['dislikes', '用户排除清单'],
-    ['officialPool', '官方推荐候选池'],
-    ['kugouPool', '酷狗候选池'],
+    ['officialPool', '网易云官方推荐候选池'],
+    ['kugouPool', '酷狗歌单与推荐候选池'],
   ];
   const marks = [];
   for (const [key, marker] of sectionMarkers) {
@@ -602,7 +602,7 @@ const readStatsProfile = () => {
   return profile;
 };
 
-// ---------------------------------------------------------------- 酷狗歌单源联动
+// ---------------------------------------------------------------- 酷狗歌单与推荐联动
 
 // 社区模组 kugou-playlist-source 的磁盘交接文件：<userData>/mods-data/<id>/files/export.json
 // （它缓存刷新后把歌单与官方推荐写成精简 JSON；见 kugou.cjs）。只读；
@@ -646,7 +646,7 @@ const kugouBrowseCache = { profile: null, at: 0 };
 const kugouBrowse = async ({ scope, playlistId, official }) => {
   const profile = readKugouProfile();
   if (!profile || profile.status !== 'linked') {
-    return { error: '酷狗歌单源没有可用数据（未安装/未登录/还没刷新过歌单）', playlists: [], themes: [] };
+    return { error: '酷狗歌单与推荐没有可用数据（未安装/未登录/还没刷新过歌单）', playlists: [], themes: [] };
   }
   const cap = 60;
   const songOf = (song) => ({ title: clip(song?.title, 100), artist: clip(song?.artist, 100) });
@@ -786,7 +786,7 @@ module.exports = function activate(api) {
         log: api.log,
         isDisposed: () => disposed,
         search: askClientSearch,
-        // 酷狗主动拉取只在用户勾选了「⑥ 酷狗歌单源」且确实有导出数据时开放：
+        // 酷狗主动拉取只在用户勾选了「⑥ 酷狗歌单与推荐」且确实有导出数据时开放：
         // 未勾选时工具不注册、系统提示也不提，AI 根本不知道有这个工具。
         kugouBrowse: config.useKugouData === true && Array.isArray(payload?.kugouSongs) && payload.kugouSongs.length > 0 ? kugouBrowse : null,
         maxRounds: config.maxRounds,
