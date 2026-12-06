@@ -16,6 +16,7 @@
 'use strict';
 
 const fs = require('fs');
+const fsp = fs.promises;
 const path = require('path');
 
 const { readArchiveProfileFrom } = require('./archive.cjs');
@@ -532,10 +533,10 @@ const electronAppOf = () => {
 const archiveCache = { signature: null, profile: null };
 
 /** 当前日志文件的 mtime 签名；读不到任何文件时返回 null。 */
-const archiveSignatureOf = (filesDir) => {
+const archiveSignatureOf = async (filesDir) => {
   let names;
   try {
-    names = fs.readdirSync(filesDir).filter((name) => name.toLowerCase().endsWith('.jsonl')).sort();
+    names = (await fsp.readdir(filesDir)).filter((name) => name.toLowerCase().endsWith('.jsonl')).sort();
   } catch {
     return null;
   }
@@ -543,24 +544,27 @@ const archiveSignatureOf = (filesDir) => {
   let latest = 0;
   for (const name of names) {
     try {
-      const mtime = fs.statSync(path.join(filesDir, name)).mtimeMs;
-      latest = Math.max(latest, mtime);
+      const st = await fsp.stat(path.join(filesDir, name));
+      latest = Math.max(latest, st.mtimeMs);
     } catch { /* 文件刚好被移走：下一次再见 */ }
   }
   signature += `@${Math.round(latest)}`;
   return signature;
 };
 
-const readArchiveProfile = () => {
+const readArchiveProfile = async () => {
   const app = electronAppOf();
   const userData = app?.getPath?.('userData');
   if (!userData) return { status: 'unavailable', sessions: 0, songs: 0, plays: 0, topArtists: [], topSongs: [], recent: [], skips: [] };
   const filesDir = path.join(userData, ...ARCHIVE_DATA_DIR);
   const modsDir = path.join(userData, ...ARCHIVE_MODS_DIR);
-  const signature = archiveSignatureOf(filesDir);
+  // 审查建议:目录扫描与聚合读文件都可能不小,走 fs.promises 避免卡 main。
+  // 聚合本身(readArchiveProfileFrom)保留同步——它在模块内统一处理缓存,重构成流式代价大,收益小。
+  const signature = await archiveSignatureOf(filesDir);
   if (signature && archiveCache.signature === signature && archiveCache.profile) {
     return archiveCache.profile;
   }
+  await new Promise((resolve) => setImmediate(resolve));
   const profile = readArchiveProfileFrom({ filesDir, modsDir });
   if (profile.status === 'linked' && signature) {
     archiveCache.signature = signature;
@@ -580,26 +584,27 @@ const STATS_DATA_DIR = ['mod-data', 'listening-stats'];
 
 const statsCache = { signature: null, profile: null };
 
-const statsSignatureOf = (root) => {
+const statsSignatureOf = async (root) => {
   let signature = '';
   let latest = 0;
   let found = 0;
-  const inspect = (rel) => {
+  const inspect = async (rel) => {
     try {
-      const st = fs.statSync(path.join(root, ...rel));
+      const st = await fsp.stat(path.join(root, ...rel));
       found += 1;
       latest = Math.max(latest, Math.round(st.mtimeMs));
     } catch { /* 文件不在：nothing to add */ }
   };
-  inspect(['agg.json']);
-  inspect(['songs.json']);
+  await inspect(['agg.json']);
+  await inspect(['songs.json']);
   try {
     const eventsDir = path.join(root, 'events');
-    for (const name of fs.readdirSync(eventsDir)) {
+    const names = await fsp.readdir(eventsDir);
+    for (const name of names) {
       if (!name.toLowerCase().endsWith('.ndjson')) continue;
       found += 1;
       try {
-        const st = fs.statSync(path.join(eventsDir, name));
+        const st = await fsp.stat(path.join(eventsDir, name));
         latest = Math.max(latest, Math.round(st.mtimeMs));
       } catch { /* raced */ }
     }
@@ -608,15 +613,16 @@ const statsSignatureOf = (root) => {
   return found > 0 ? signature : null;
 };
 
-const readStatsProfile = () => {
+const readStatsProfile = async () => {
   const app = electronAppOf();
   const userData = app?.getPath?.('userData');
   if (!userData) return { status: 'unavailable', sessions: 0, songs: 0, plays: 0, topArtists: [], topSongs: [], recent: [], skips: [] };
   const root = path.join(userData, ...STATS_DATA_DIR);
-  const signature = statsSignatureOf(root);
+  const signature = await statsSignatureOf(root);
   if (signature && statsCache.signature === signature && statsCache.profile) {
     return statsCache.profile;
   }
+  await new Promise((resolve) => setImmediate(resolve));
   const profile = readStatsProfileFrom(userData);
   if (profile.status === 'linked' && signature) {
     statsCache.signature = signature;
@@ -637,24 +643,25 @@ const KUGOU_DATA_DIR = ['mods-data', 'kugou-playlist-source', 'files'];
 
 const kugouCache = { signature: null, profile: null };
 
-const kugouSignatureOf = (root) => {
+const kugouSignatureOf = async (root) => {
   try {
-    const st = fs.statSync(path.join(root, 'export.json'));
+    const st = await fsp.stat(path.join(root, 'export.json'));
     return String(Math.round(st.mtimeMs));
   } catch {
     return null;
   }
 };
 
-const readKugouProfile = () => {
+const readKugouProfile = async () => {
   const app = electronAppOf();
   const userData = app?.getPath?.('userData');
   if (!userData) return { status: 'unavailable', playlistSongs: [], officialSongs: [], playlistNames: [] };
   const root = path.join(userData, ...KUGOU_DATA_DIR);
-  const signature = kugouSignatureOf(root);
+  const signature = await kugouSignatureOf(root);
   if (signature && kugouCache.signature === signature && kugouCache.profile) {
     return kugouCache.profile;
   }
+  await new Promise((resolve) => setImmediate(resolve));
   const profile = readKugouExportFrom(root);
   if (profile && profile.status === 'linked' && signature) {
     kugouCache.signature = signature;
@@ -670,7 +677,7 @@ const readKugouProfile = () => {
  * list=目录（每单带前几首样例让 AI 能挑），songs=完整曲目（≤60 首）。 */
 const kugouBrowseCache = { profile: null, at: 0 };
 const kugouBrowse = async ({ scope, playlistId, official }) => {
-  const profile = readKugouProfile();
+  const profile = await readKugouProfile();
   if (!profile || profile.status !== 'linked') {
     return { error: '酷狗歌单与推荐没有可用数据（未安装/未登录/还没刷新过歌单）', playlists: [], themes: [] };
   }
@@ -720,9 +727,9 @@ module.exports = function activate(api) {
 
   /* 「听歌档案」联动：渲染进程要摘要时实时来读（mtime 缓存兜底），
    * 不在 activate 时就读——安装与否、有没有记录都可能随时变化。 */
-  api.rpc.handle('archiveProfile', () => readArchiveProfile());
-  api.rpc.handle('statsProfile', () => readStatsProfile());
-  api.rpc.handle('kugouProfile', () => readKugouProfile());
+  api.rpc.handle('archiveProfile', async () => readArchiveProfile());
+  api.rpc.handle('statsProfile', async () => readStatsProfile());
+  api.rpc.handle('kugouProfile', async () => readKugouProfile());
 
   // ---------------------------------------------------------------- 工具调用
 
